@@ -71,6 +71,10 @@ type Client struct {
 	outSeqNum    uint16
 	outTimestamp uint32
 	outMu        sync.Mutex
+	// Per-sender tracking for multi-user audio
+	senderSeq  map[string]uint16
+	senderTs   map[string]uint32
+	senderSSRC map[string]uint32
 }
 
 // FileMetadata stores delay info for merging
@@ -659,14 +663,15 @@ func handleLeaveRoom(msg map[string]interface{}) {
 	log.Printf("[GO-SFU] Client left room: %s from %s", clientID, roomID)
 }
 
-// === Audio Forwarding (All-to-All) ===
+// === Audio Forwarding (All-to-All with per-sender tracking) ===
 
 func forwardAudio(room *Room, senderID string, senderRole string, packet *rtp.Packet) {
 	room.mu.RLock()
 	clients := room.Clients
 	room.mu.RUnlock()
 
-	// Everyone hears everyone (WhatsApp-like)
+	// Each recipient maintains separate sequence/timestamp per sender
+	// This prevents packet interleaving when multiple users speak
 	for clientID, client := range clients {
 		if clientID == senderID {
 			continue
@@ -674,16 +679,37 @@ func forwardAudio(room *Room, senderID string, senderRole string, packet *rtp.Pa
 
 		if client.OutputTrack != nil {
 			client.outMu.Lock()
-			client.outSeqNum++
-			client.outTimestamp += 960
+
+			// Initialize per-sender tracking maps if not exists
+			if client.senderSeq == nil {
+				client.senderSeq = make(map[string]uint16)
+				client.senderTs = make(map[string]uint32)
+				client.senderSSRC = make(map[string]uint32)
+			}
+
+			// Get or create SSRC for this sender
+			if _, exists := client.senderSSRC[senderID]; !exists {
+				// Use hash of senderID to create unique SSRC
+				ssrc := uint32(0)
+				for i, c := range senderID {
+					ssrc += uint32(c) * uint32(i+1)
+				}
+				client.senderSSRC[senderID] = ssrc
+				client.senderSeq[senderID] = 0
+				client.senderTs[senderID] = 0
+			}
+
+			// Increment sequence/timestamp for this specific sender
+			client.senderSeq[senderID]++
+			client.senderTs[senderID] += 960
 
 			newPacket := &rtp.Packet{
 				Header: rtp.Header{
 					Version:        2,
 					PayloadType:    111,
-					SequenceNumber: client.outSeqNum,
-					Timestamp:      client.outTimestamp,
-					SSRC:           room.OutputSSRC,
+					SequenceNumber: client.senderSeq[senderID],
+					Timestamp:      client.senderTs[senderID],
+					SSRC:           client.senderSSRC[senderID],
 				},
 				Payload: packet.Payload,
 			}
