@@ -23,40 +23,51 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
+// === Online Users Management ===
+type OnlineUser struct {
+	ID     string          `json:"id"`
+	Name   string          `json:"name"`
+	Conn   *websocket.Conn `json:"-"`
+	connMu sync.Mutex      `json:"-"`
+	InCall bool            `json:"inCall"`
+	RoomID string          `json:"roomId,omitempty"`
+}
+
+var onlineUsers = make(map[string]*OnlineUser)
+var onlineUsersMu sync.RWMutex
+
 // Room holds all clients in a room
 type Room struct {
 	ID            string
 	Clients       map[string]*Client
 	AdminID       string
+	AdminName     string
 	AdminFolder   string
 	Recording     bool
 	CreatedAt     time.Time
 	OutputSSRC    uint32
 	ActiveSpeaker string
 	LastSpoke     time.Time
-	// Multi-track support: map[userID] -> output track on admin's PC
-	UserTracks   map[string]*webrtc.TrackLocalStaticRTP
-	UserTrackSeq map[string]uint16 // Sequence number per user track
-	UserTrackTs  map[string]uint32 // Timestamp per user track
-	mu           sync.RWMutex
+	UserTracks    map[string]*webrtc.TrackLocalStaticRTP
+	UserTrackSeq  map[string]uint16
+	UserTrackTs   map[string]uint32
+	mu            sync.RWMutex
 }
 
-// Client represents a connected user
+// Client represents a connected user in a call
 type Client struct {
 	ID           string
+	Name         string
 	Role         string // "admin" or "user"
 	Conn         *websocket.Conn
-	connMu       sync.Mutex // Mutex for WebSocket writes
+	connMu       sync.Mutex
 	PC           *webrtc.PeerConnection
 	AudioTrack   *webrtc.TrackRemote
 	OutputTrack  *webrtc.TrackLocalStaticRTP
 	OggWriter    *oggwriter.OggWriter
 	OggFilename  string
 	PacketCount  int64
-	AdminOgg     *oggwriter.OggWriter
-	AdminOggFile string
-	JoinedAt     time.Time // To calculate delay
-	// RTP rewriting for multiple sources
+	JoinedAt     time.Time
 	outSeqNum    uint16
 	outTimestamp uint32
 	outMu        sync.Mutex
@@ -71,7 +82,6 @@ type FileMetadata struct {
 var rooms = make(map[string]*Room)
 var roomsMu sync.Mutex
 
-// Store metadata for recordings (roomId -> []FileMetadata)
 var recordingMeta = make(map[string][]FileMetadata)
 var metaMu sync.Mutex
 
@@ -101,7 +111,7 @@ func main() {
 	http.HandleFunc("/recordings", corsHandler(handleListRecordings))
 	http.HandleFunc("/recordings/", corsHandler(handleRecordingFile))
 
-	log.Printf("[GO-SFU] Starting on port %s (Sync Fix)", port)
+	log.Printf("[GO-SFU] Starting on port %s (Demo Mode - No Login)", port)
 	log.Fatal(http.ListenAndServe(":"+port, nil))
 }
 
@@ -113,13 +123,17 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	var connRoomID, connClientID string // Track this connection's room/client
+	var currentUserID string
+	var connRoomID, connClientID string
 
 	for {
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
 			log.Println("Read error:", err)
 			// Clean up on disconnect
+			if currentUserID != "" {
+				handleUserDisconnect(currentUserID)
+			}
 			if connRoomID != "" && connClientID != "" {
 				handleLeaveRoom(map[string]interface{}{
 					"roomId":   connRoomID,
@@ -137,10 +151,23 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		msgType, _ := message["type"].(string)
 
 		switch msgType {
+		case "register":
+			// User comes online with a name
+			currentUserID = handleRegister(conn, message)
+		case "get-online-users":
+			sendOnlineUsers(conn)
+		case "get-active-rooms":
+			sendActiveRooms(conn)
+		case "create-room":
+			roomID := handleCreateRoom(conn, message)
+			connRoomID = roomID
+			connClientID, _ = message["userId"].(string)
 		case "join-room":
 			handleJoinRoom(conn, message)
 			connRoomID, _ = message["roomId"].(string)
 			connClientID, _ = message["clientId"].(string)
+		case "invite-user":
+			handleInviteUser(message)
 		case "offer":
 			handleOffer(conn, message)
 		case "ice-candidate":
@@ -148,43 +175,223 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		case "leave-room":
 			handleLeaveRoom(message)
 			connRoomID, connClientID = "", ""
+		case "end-room":
+			handleEndRoom(message)
+			connRoomID, connClientID = "", ""
 		case "renegotiate-answer":
 			handleRenegotiateAnswer(message)
 		}
 	}
 }
 
+// === Online User Management ===
+
+func handleRegister(conn *websocket.Conn, msg map[string]interface{}) string {
+	userID := fmt.Sprintf("%d", time.Now().UnixNano())
+	name := msg["name"].(string)
+
+	user := &OnlineUser{
+		ID:     userID,
+		Name:   name,
+		Conn:   conn,
+		InCall: false,
+	}
+
+	onlineUsersMu.Lock()
+	onlineUsers[userID] = user
+	onlineUsersMu.Unlock()
+
+	// Send registration confirmation
+	response := map[string]interface{}{
+		"type":   "registered",
+		"userId": userID,
+		"name":   name,
+	}
+	data, _ := json.Marshal(response)
+	conn.WriteMessage(websocket.TextMessage, data)
+
+	// Broadcast updated online users to everyone
+	broadcastOnlineUsers()
+
+	log.Printf("[GO-SFU] User registered: %s (%s)", name, userID)
+	return userID
+}
+
+func handleUserDisconnect(userID string) {
+	onlineUsersMu.Lock()
+	delete(onlineUsers, userID)
+	onlineUsersMu.Unlock()
+	broadcastOnlineUsers()
+	log.Printf("[GO-SFU] User disconnected: %s", userID)
+}
+
+func sendOnlineUsers(conn *websocket.Conn) {
+	onlineUsersMu.RLock()
+	users := make([]map[string]interface{}, 0, len(onlineUsers))
+	for _, u := range onlineUsers {
+		users = append(users, map[string]interface{}{
+			"id":     u.ID,
+			"name":   u.Name,
+			"inCall": u.InCall,
+			"roomId": u.RoomID,
+		})
+	}
+	onlineUsersMu.RUnlock()
+
+	response := map[string]interface{}{
+		"type":  "online-users",
+		"users": users,
+	}
+	data, _ := json.Marshal(response)
+	conn.WriteMessage(websocket.TextMessage, data)
+}
+
+func broadcastOnlineUsers() {
+	onlineUsersMu.RLock()
+	users := make([]map[string]interface{}, 0, len(onlineUsers))
+	for _, u := range onlineUsers {
+		users = append(users, map[string]interface{}{
+			"id":     u.ID,
+			"name":   u.Name,
+			"inCall": u.InCall,
+			"roomId": u.RoomID,
+		})
+	}
+	onlineUsersMu.RUnlock()
+
+	response := map[string]interface{}{
+		"type":  "online-users",
+		"users": users,
+	}
+	data, _ := json.Marshal(response)
+
+	onlineUsersMu.RLock()
+	for _, u := range onlineUsers {
+		u.connMu.Lock()
+		u.Conn.WriteMessage(websocket.TextMessage, data)
+		u.connMu.Unlock()
+	}
+	onlineUsersMu.RUnlock()
+}
+
+func sendActiveRooms(conn *websocket.Conn) {
+	roomsMu.Lock()
+	activeRooms := make([]map[string]interface{}, 0)
+	for _, room := range rooms {
+		room.mu.RLock()
+		activeRooms = append(activeRooms, map[string]interface{}{
+			"id":               room.ID,
+			"adminName":        room.AdminName,
+			"participantCount": len(room.Clients),
+		})
+		room.mu.RUnlock()
+	}
+	roomsMu.Unlock()
+
+	response := map[string]interface{}{
+		"type":  "active-rooms",
+		"rooms": activeRooms,
+	}
+	data, _ := json.Marshal(response)
+	conn.WriteMessage(websocket.TextMessage, data)
+}
+
+// === Room Management ===
+
+func handleCreateRoom(conn *websocket.Conn, msg map[string]interface{}) string {
+	userID := msg["userId"].(string)
+	userName := msg["userName"].(string)
+	roomID := fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)
+	now := time.Now()
+
+	adminFolder := fmt.Sprintf("recordings/%s", roomID)
+	os.MkdirAll(adminFolder, 0755)
+
+	room := &Room{
+		ID:           roomID,
+		Clients:      make(map[string]*Client),
+		AdminID:      userID,
+		AdminName:    userName,
+		AdminFolder:  adminFolder,
+		Recording:    true,
+		CreatedAt:    now,
+		OutputSSRC:   uint32(time.Now().UnixNano() & 0xFFFFFFFF),
+		UserTracks:   make(map[string]*webrtc.TrackLocalStaticRTP),
+		UserTrackSeq: make(map[string]uint16),
+		UserTrackTs:  make(map[string]uint32),
+	}
+
+	roomsMu.Lock()
+	rooms[roomID] = room
+	roomsMu.Unlock()
+
+	// Update user status
+	onlineUsersMu.Lock()
+	if user, exists := onlineUsers[userID]; exists {
+		user.InCall = true
+		user.RoomID = roomID
+	}
+	onlineUsersMu.Unlock()
+
+	// Send room created response
+	response := map[string]interface{}{
+		"type":      "room-created",
+		"roomId":    roomID,
+		"adminId":   userID,
+		"adminName": userName,
+	}
+	data, _ := json.Marshal(response)
+	conn.WriteMessage(websocket.TextMessage, data)
+
+	broadcastOnlineUsers()
+	log.Printf("[GO-SFU] Room created: %s by %s", roomID, userName)
+	return roomID
+}
+
+func handleInviteUser(msg map[string]interface{}) {
+	roomID := msg["roomId"].(string)
+	targetUserID := msg["targetUserId"].(string)
+	inviterName := msg["inviterName"].(string)
+
+	onlineUsersMu.RLock()
+	targetUser, exists := onlineUsers[targetUserID]
+	onlineUsersMu.RUnlock()
+
+	if exists && !targetUser.InCall {
+		invite := map[string]interface{}{
+			"type":        "call-invite",
+			"roomId":      roomID,
+			"inviterName": inviterName,
+		}
+		data, _ := json.Marshal(invite)
+		targetUser.connMu.Lock()
+		targetUser.Conn.WriteMessage(websocket.TextMessage, data)
+		targetUser.connMu.Unlock()
+		log.Printf("[GO-SFU] Invite sent to %s for room %s", targetUserID, roomID)
+	}
+}
+
 func handleJoinRoom(conn *websocket.Conn, msg map[string]interface{}) {
 	roomID := msg["roomId"].(string)
 	clientID := msg["clientId"].(string)
+	userName, _ := msg["userName"].(string)
 	role := msg["role"].(string)
 	now := time.Now()
 
 	roomsMu.Lock()
 	room, exists := rooms[roomID]
 	if !exists {
-		room = &Room{
-			ID:           roomID,
-			Clients:      make(map[string]*Client),
-			Recording:    true,
-			CreatedAt:    now,
-			OutputSSRC:   uint32(time.Now().UnixNano() & 0xFFFFFFFF),
-			UserTracks:   make(map[string]*webrtc.TrackLocalStaticRTP),
-			UserTrackSeq: make(map[string]uint16),
-			UserTrackTs:  make(map[string]uint32),
+		roomsMu.Unlock()
+		response := map[string]interface{}{
+			"type":  "error",
+			"error": "Room not found",
 		}
-		rooms[roomID] = room
-		log.Printf("[GO-SFU] Room created: %s at %v", roomID, now)
-	}
-
-	if role == "admin" && room.AdminID == "" {
-		room.AdminID = clientID[:8]
-		room.AdminFolder = fmt.Sprintf("recordings/%s", room.AdminID)
-		os.MkdirAll(room.AdminFolder, 0755)
+		data, _ := json.Marshal(response)
+		conn.WriteMessage(websocket.TextMessage, data)
+		return
 	}
 	roomsMu.Unlock()
 
-	// Calculate delay relative to room creation
 	delayMs := now.Sub(room.CreatedAt).Milliseconds()
 	if delayMs < 0 {
 		delayMs = 0
@@ -194,14 +401,12 @@ func handleJoinRoom(conn *websocket.Conn, msg map[string]interface{}) {
 	var oggFilename string
 
 	if room.AdminFolder != "" {
-		// e.g., recordings/ADMINID/ROOMID_user_CLIENTID.ogg
 		oggFilename = fmt.Sprintf("%s/%s_%s_%s.ogg", room.AdminFolder, roomID, role, clientID[:8])
 		var err error
 		oggWriter, err = oggwriter.New(oggFilename, 48000, 2)
 		if err != nil {
 			log.Printf("[GO-SFU] OGG writer error: %v", err)
 		} else {
-			// Store metadata for sync
 			metaMu.Lock()
 			recordingMeta[roomID] = append(recordingMeta[roomID], FileMetadata{
 				Filename: oggFilename,
@@ -254,6 +459,7 @@ func handleJoinRoom(conn *websocket.Conn, msg map[string]interface{}) {
 
 	client := &Client{
 		ID:          clientID,
+		Name:        userName,
 		Role:        role,
 		Conn:        conn,
 		PC:          pc,
@@ -265,10 +471,26 @@ func handleJoinRoom(conn *websocket.Conn, msg map[string]interface{}) {
 
 	room.mu.Lock()
 	room.Clients[clientID] = client
+	participants := make([]map[string]interface{}, 0, len(room.Clients))
+	for _, c := range room.Clients {
+		participants = append(participants, map[string]interface{}{
+			"id":   c.ID,
+			"name": c.Name,
+			"role": c.Role,
+		})
+	}
 	room.mu.Unlock()
 
+	// Update online user status
+	onlineUsersMu.Lock()
+	if user, exists := onlineUsers[clientID]; exists {
+		user.InCall = true
+		user.RoomID = roomID
+	}
+	onlineUsersMu.Unlock()
+
 	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-		log.Printf("[GO-SFU] Audio track from %s (role: %s)", clientID, role)
+		log.Printf("[GO-SFU] Audio track from %s (%s, role: %s)", userName, clientID, role)
 		client.AudioTrack = track
 
 		go func() {
@@ -301,411 +523,405 @@ func handleJoinRoom(conn *websocket.Conn, msg map[string]interface{}) {
 		}
 	})
 
+	// Send join confirmation with all participants
 	response := map[string]interface{}{
-		"type":     "joined",
-		"roomId":   roomID,
-		"clientId": clientID,
+		"type":         "joined",
+		"roomId":       roomID,
+		"clientId":     clientID,
+		"role":         role,
+		"participants": participants,
 	}
 	data, _ := json.Marshal(response)
-	client.connMu.Lock()
 	conn.WriteMessage(websocket.TextMessage, data)
-	client.connMu.Unlock()
 
-	log.Printf("[GO-SFU] Client %s joined room %s as %s", clientID, roomID, role)
-
-	// If this is a user joining and admin exists, create a dedicated track for this user
-	if role == "user" {
-		room.mu.RLock()
-		var admin *Client
-		for _, c := range room.Clients {
-			if c.Role == "admin" {
-				admin = c
-				break
+	// Notify existing clients about new participant
+	room.mu.RLock()
+	for id, c := range room.Clients {
+		if id != clientID {
+			notif := map[string]interface{}{
+				"type":     "peer-joined",
+				"clientId": clientID,
+				"userName": userName,
+				"role":     role,
 			}
-		}
-		room.mu.RUnlock()
-
-		if admin != nil && admin.PC != nil {
-			// Create a dedicated track for this user on admin's connection
-			userTrack, err := webrtc.NewTrackLocalStaticRTP(
-				webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus},
-				fmt.Sprintf("audio-user-%s", clientID[:8]),
-				fmt.Sprintf("stream-user-%s", clientID[:8]),
-			)
-			if err == nil {
-				sender, addErr := admin.PC.AddTrack(userTrack)
-				if addErr == nil {
-					// Store the track
-					room.mu.Lock()
-					room.UserTracks[clientID] = userTrack
-					room.UserTrackSeq[clientID] = 0
-					room.UserTrackTs[clientID] = 0
-					room.mu.Unlock()
-
-					// Read RTCP in background
-					go func() {
-						rtcpBuf := make([]byte, 1500)
-						for {
-							if _, _, err := sender.Read(rtcpBuf); err != nil {
-								return
-							}
-						}
-					}()
-
-					// Trigger renegotiation - create new offer from admin
-					offer, err := admin.PC.CreateOffer(nil)
-					if err == nil {
-						admin.PC.SetLocalDescription(offer)
-						renegMsg := map[string]interface{}{
-							"type": "renegotiate",
-							"sdp":  offer.SDP,
-						}
-						renegData, _ := json.Marshal(renegMsg)
-						admin.connMu.Lock()
-						admin.Conn.WriteMessage(websocket.TextMessage, renegData)
-						admin.connMu.Unlock()
-						log.Printf("[GO-SFU] Created track for user %s on admin, renegotiating", clientID[:8])
-					}
-				}
-			}
+			notifData, _ := json.Marshal(notif)
+			c.connMu.Lock()
+			c.Conn.WriteMessage(websocket.TextMessage, notifData)
+			c.connMu.Unlock()
 		}
 	}
-}
-
-func forwardAudio(room *Room, senderID string, senderRole string, packet *rtp.Packet) {
-	room.mu.RLock()
-	clients := room.Clients
-	userTracks := room.UserTracks
 	room.mu.RUnlock()
 
-	if senderRole == "admin" {
-		// Admin broadcasts to all users using their single output track
-		for clientID, client := range clients {
-			if clientID == senderID || client.Role != "user" {
-				continue
-			}
-			if client.OutputTrack != nil {
-				client.outMu.Lock()
-				client.outSeqNum++
-				client.outTimestamp += 960
-
-				newPacket := &rtp.Packet{
-					Header: rtp.Header{
-						Version:        2,
-						PayloadType:    111,
-						SequenceNumber: client.outSeqNum,
-						Timestamp:      client.outTimestamp,
-						SSRC:           room.OutputSSRC,
-					},
-					Payload: packet.Payload,
-				}
-				client.outMu.Unlock()
-				client.OutputTrack.WriteRTP(newPacket)
-			}
-		}
-	} else if senderRole == "user" {
-		// User audio goes to their dedicated track on admin's connection
-		room.mu.Lock()
-		track, exists := userTracks[senderID]
-		if exists && track != nil {
-			room.UserTrackSeq[senderID]++
-			room.UserTrackTs[senderID] += 960
-
-			newPacket := &rtp.Packet{
-				Header: rtp.Header{
-					Version:        2,
-					PayloadType:    111,
-					SequenceNumber: room.UserTrackSeq[senderID],
-					Timestamp:      room.UserTrackTs[senderID],
-					SSRC:           uint32(time.Now().UnixNano()) & 0xFFFFFFFF,
-				},
-				Payload: packet.Payload,
-			}
-			room.mu.Unlock()
-			track.WriteRTP(newPacket)
-		} else {
-			room.mu.Unlock()
-		}
-	}
+	broadcastOnlineUsers()
+	log.Printf("[GO-SFU] %s (%s) joined room %s as %s", userName, clientID, roomID, role)
 }
 
-func handleOffer(conn *websocket.Conn, msg map[string]interface{}) {
-	roomID := msg["roomId"].(string)
-	clientID := msg["clientId"].(string)
-	sdpString := msg["sdp"].(string)
+func handleEndRoom(msg map[string]interface{}) {
+	roomID, _ := msg["roomId"].(string)
 
 	roomsMu.Lock()
-	room := rooms[roomID]
+	room, exists := rooms[roomID]
+	if !exists {
+		roomsMu.Unlock()
+		return
+	}
+	delete(rooms, roomID)
 	roomsMu.Unlock()
-	if room == nil {
-		return
+
+	room.mu.Lock()
+	for _, client := range room.Clients {
+		if client.OggWriter != nil {
+			client.OggWriter.Close()
+		}
+		if client.PC != nil {
+			client.PC.Close()
+		}
+		// Notify client
+		endMsg := map[string]interface{}{
+			"type": "room-ended",
+		}
+		endData, _ := json.Marshal(endMsg)
+		client.connMu.Lock()
+		client.Conn.WriteMessage(websocket.TextMessage, endData)
+		client.connMu.Unlock()
+
+		// Update online status
+		onlineUsersMu.Lock()
+		if user, exists := onlineUsers[client.ID]; exists {
+			user.InCall = false
+			user.RoomID = ""
+		}
+		onlineUsersMu.Unlock()
 	}
+	room.mu.Unlock()
 
-	room.mu.RLock()
-	client := room.Clients[clientID]
-	room.mu.RUnlock()
-	if client == nil {
-		return
-	}
-
-	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdpString}
-	if err := client.PC.SetRemoteDescription(offer); err != nil {
-		log.Println("SetRemoteDescription error:", err)
-		return
-	}
-
-	answer, _ := client.PC.CreateAnswer(nil)
-	client.PC.SetLocalDescription(answer)
-
-	response := map[string]interface{}{"type": "answer", "sdp": answer.SDP}
-	data, _ := json.Marshal(response)
-	client.connMu.Lock()
-	conn.WriteMessage(websocket.TextMessage, data)
-	client.connMu.Unlock()
-}
-
-func handleRenegotiateAnswer(msg map[string]interface{}) {
-	roomID := msg["roomId"].(string)
-	clientID := msg["clientId"].(string)
-	sdpString := msg["sdp"].(string)
-
-	roomsMu.Lock()
-	room := rooms[roomID]
-	roomsMu.Unlock()
-	if room == nil {
-		return
-	}
-
-	room.mu.RLock()
-	client := room.Clients[clientID]
-	room.mu.RUnlock()
-	if client == nil {
-		return
-	}
-
-	answer := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdpString}
-	if err := client.PC.SetRemoteDescription(answer); err != nil {
-		log.Println("Renegotiate SetRemoteDescription error:", err)
-	} else {
-		log.Printf("[GO-SFU] Renegotiation complete for %s", clientID[:8])
-	}
-}
-
-func handleICECandidate(conn *websocket.Conn, msg map[string]interface{}) {
-	roomID := msg["roomId"].(string)
-	clientID := msg["clientId"].(string)
-	candidateData := msg["candidate"].(map[string]interface{})
-
-	roomsMu.Lock()
-	room := rooms[roomID]
-	roomsMu.Unlock()
-	if room == nil {
-		return
-	}
-
-	room.mu.RLock()
-	client := room.Clients[clientID]
-	room.mu.RUnlock()
-	if client == nil {
-		return
-	}
-
-	candidate := webrtc.ICECandidateInit{Candidate: candidateData["candidate"].(string)}
-	client.PC.AddICECandidate(candidate)
+	// Merge recordings
+	go mergeRecordings(roomID)
+	broadcastOnlineUsers()
+	log.Printf("[GO-SFU] Room ended: %s", roomID)
 }
 
 func handleLeaveRoom(msg map[string]interface{}) {
 	roomID, _ := msg["roomId"].(string)
 	clientID, _ := msg["clientId"].(string)
-	if roomID == "" || clientID == "" {
-		return
-	}
 
 	roomsMu.Lock()
-	room := rooms[roomID]
+	room, exists := rooms[roomID]
 	roomsMu.Unlock()
-	if room == nil {
+
+	if !exists {
 		return
 	}
 
 	room.mu.Lock()
-	client := room.Clients[clientID]
-	isAdmin := client != nil && client.Role == "admin"
-
-	if client != nil {
+	client, exists := room.Clients[clientID]
+	if exists {
 		if client.OggWriter != nil {
 			client.OggWriter.Close()
 		}
-		client.PC.Close()
-		delete(room.Clients, clientID)
-		log.Printf("[GO-SFU] Client %s left room %s", clientID, roomID)
-	}
-
-	// If admin left, disconnect all users and end room
-	if isAdmin {
-		log.Printf("[GO-SFU] Admin left - ending room %s", roomID)
-		for cid, c := range room.Clients {
-			// Send room-ended message to each user
-			endMsg := map[string]interface{}{"type": "room-ended", "roomId": roomID}
-			data, _ := json.Marshal(endMsg)
-			c.connMu.Lock()
-			c.Conn.WriteMessage(websocket.TextMessage, data)
-			c.connMu.Unlock()
-			// Close their recording and connection
-			if c.OggWriter != nil {
-				c.OggWriter.Close()
-			}
-			c.PC.Close()
-			delete(room.Clients, cid)
-			log.Printf("[GO-SFU] Force-disconnected user %s", cid)
+		if client.PC != nil {
+			client.PC.Close()
 		}
-	}
+		delete(room.Clients, clientID)
 
-	// If room empty, finalize recordings
-	if len(room.Clients) == 0 {
-		room.Recording = false
-		go finalizeRecordings(room.AdminFolder, roomID)
-		roomsMu.Lock()
-		delete(rooms, roomID)
-		roomsMu.Unlock()
+		// If admin left, end the room
+		if room.AdminID == clientID {
+			room.mu.Unlock()
+			handleEndRoom(map[string]interface{}{"roomId": roomID})
+			return
+		}
 	}
 	room.mu.Unlock()
+
+	// Update online status
+	onlineUsersMu.Lock()
+	if user, exists := onlineUsers[clientID]; exists {
+		user.InCall = false
+		user.RoomID = ""
+	}
+	onlineUsersMu.Unlock()
+
+	// Notify others
+	room.mu.RLock()
+	for _, c := range room.Clients {
+		leftMsg := map[string]interface{}{
+			"type":     "peer-left",
+			"clientId": clientID,
+		}
+		leftData, _ := json.Marshal(leftMsg)
+		c.connMu.Lock()
+		c.Conn.WriteMessage(websocket.TextMessage, leftData)
+		c.connMu.Unlock()
+	}
+	room.mu.RUnlock()
+
+	broadcastOnlineUsers()
+	log.Printf("[GO-SFU] Client left room: %s from %s", clientID, roomID)
 }
 
-func finalizeRecordings(adminFolder string, roomID string) {
-	if adminFolder == "" {
-		return
-	}
-	time.Sleep(1 * time.Second)
+// === Audio Forwarding (All-to-All) ===
 
-	// Get metadata for this room
-	metaMu.Lock()
-	filesMeta, ok := recordingMeta[roomID]
-	delete(recordingMeta, roomID) // clean up
-	metaMu.Unlock()
+func forwardAudio(room *Room, senderID string, senderRole string, packet *rtp.Packet) {
+	room.mu.RLock()
+	clients := room.Clients
+	room.mu.RUnlock()
 
-	if !ok || len(filesMeta) == 0 {
-		log.Println("[GO-SFU] No file metadata for merge")
-		return
-	}
+	// Everyone hears everyone (WhatsApp-like)
+	for clientID, client := range clients {
+		if clientID == senderID {
+			continue
+		}
 
-	log.Printf("[GO-SFU] Merging %d files for room %s with alignment", len(filesMeta), roomID)
-	outputFile := fmt.Sprintf("%s/%s_merged.mp3", adminFolder, roomID)
+		if client.OutputTrack != nil {
+			client.outMu.Lock()
+			client.outSeqNum++
+			client.outTimestamp += 960
 
-	// Build FFmpeg command with complex filter
-	// ffmpeg -i file1 -i file2 ... -filter_complex "[0:a]adelay=delay1|delay1[a0];[1:a]adelay=delay2|delay2[a1];[a0][a1]amix=inputs=2..." output
-
-	args := []string{"-y"}
-	for _, f := range filesMeta {
-		args = append(args, "-i", f.Filename)
-	}
-
-	var filters []string
-	var inputs []string
-
-	for i, f := range filesMeta {
-		delay := f.DelayMs
-		// adelay takes delay in milliseconds. For stereo, use "del|del" (or just del if it applies to all channels)
-		// We'll safe-guard with del|del assuming stereo or mono-compatible syntax
-		filterTag := fmt.Sprintf("[a%d]", i)
-		filters = append(filters, fmt.Sprintf("[%d:a]adelay=%d|%d%s", i, delay, delay, filterTag))
-		inputs = append(inputs, filterTag)
-	}
-
-	filterChain := strings.Join(filters, ";") + ";" + strings.Join(inputs, "") + fmt.Sprintf("amix=inputs=%d:duration=longest:dropout_transition=0", len(filesMeta))
-
-	args = append(args, "-filter_complex", filterChain,
-		"-acodec", "libmp3lame", "-ab", "128k", "-ar", "48000", "-ac", "1",
-		outputFile)
-
-	cmd := exec.Command("ffmpeg", args...)
-	output, err := cmd.CombinedOutput()
-
-	if err != nil {
-		log.Printf("[GO-SFU] FFmpeg error: %v\nOutput: %s", err, string(output))
-	} else {
-		log.Printf("[GO-SFU] Merged to: %s", outputFile)
-		// Cleanup OGG files
-		for _, f := range filesMeta {
-			os.Remove(f.Filename)
+			newPacket := &rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					PayloadType:    111,
+					SequenceNumber: client.outSeqNum,
+					Timestamp:      client.outTimestamp,
+					SSRC:           room.OutputSSRC,
+				},
+				Payload: packet.Payload,
+			}
+			client.outMu.Unlock()
+			client.OutputTrack.WriteRTP(newPacket)
 		}
 	}
 }
 
-type RecordingInfo struct {
-	Filename  string `json:"filename"`
-	Size      int64  `json:"size"`
-	CreatedAt string `json:"createdAt"`
-	URL       string `json:"url"`
-}
+// === WebRTC Signaling ===
 
-func handleListRecordings(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "GET" {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+func handleOffer(conn *websocket.Conn, msg map[string]interface{}) {
+	roomID := msg["roomId"].(string)
+	clientID := msg["clientId"].(string)
+
+	roomsMu.Lock()
+	room := rooms[roomID]
+	roomsMu.Unlock()
+
+	if room == nil {
 		return
 	}
 
-	var recordings []RecordingInfo
-	adminDirs, err := os.ReadDir("recordings")
+	room.mu.RLock()
+	client := room.Clients[clientID]
+	room.mu.RUnlock()
+
+	if client == nil || client.PC == nil {
+		return
+	}
+
+	sdpData := msg["sdp"].(map[string]interface{})
+	sdpString := sdpData["sdp"].(string)
+
+	offer := webrtc.SessionDescription{
+		Type: webrtc.SDPTypeOffer,
+		SDP:  sdpString,
+	}
+
+	if err := client.PC.SetRemoteDescription(offer); err != nil {
+		log.Println("SetRemoteDescription error:", err)
+		return
+	}
+
+	answer, err := client.PC.CreateAnswer(nil)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
+		log.Println("CreateAnswer error:", err)
+		return
+	}
+
+	if err := client.PC.SetLocalDescription(answer); err != nil {
+		log.Println("SetLocalDescription error:", err)
+		return
+	}
+
+	response := map[string]interface{}{
+		"type": "answer",
+		"sdp": map[string]interface{}{
+			"type": "answer",
+			"sdp":  client.PC.LocalDescription().SDP,
+		},
+	}
+	data, _ := json.Marshal(response)
+	client.connMu.Lock()
+	conn.WriteMessage(websocket.TextMessage, data)
+	client.connMu.Unlock()
+}
+
+func handleICECandidate(conn *websocket.Conn, msg map[string]interface{}) {
+	roomID, _ := msg["roomId"].(string)
+	clientID, _ := msg["clientId"].(string)
+
+	roomsMu.Lock()
+	room := rooms[roomID]
+	roomsMu.Unlock()
+
+	if room == nil {
+		return
+	}
+
+	room.mu.RLock()
+	client := room.Clients[clientID]
+	room.mu.RUnlock()
+
+	if client == nil || client.PC == nil {
+		return
+	}
+
+	candidateData := msg["candidate"].(map[string]interface{})
+	candidate := webrtc.ICECandidateInit{
+		Candidate: candidateData["candidate"].(string),
+	}
+	if sdpMid, ok := candidateData["sdpMid"].(string); ok {
+		candidate.SDPMid = &sdpMid
+	}
+	if sdpMLineIndex, ok := candidateData["sdpMLineIndex"].(float64); ok {
+		idx := uint16(sdpMLineIndex)
+		candidate.SDPMLineIndex = &idx
+	}
+
+	client.PC.AddICECandidate(candidate)
+}
+
+func handleRenegotiateAnswer(msg map[string]interface{}) {
+	roomID, _ := msg["roomId"].(string)
+	clientID, _ := msg["clientId"].(string)
+
+	roomsMu.Lock()
+	room := rooms[roomID]
+	roomsMu.Unlock()
+
+	if room == nil {
+		return
+	}
+
+	room.mu.RLock()
+	client := room.Clients[clientID]
+	room.mu.RUnlock()
+
+	if client == nil || client.PC == nil {
+		return
+	}
+
+	sdpData := msg["sdp"].(map[string]interface{})
+	sdpString := sdpData["sdp"].(string)
+
+	answer := webrtc.SessionDescription{
+		Type: webrtc.SDPTypeAnswer,
+		SDP:  sdpString,
+	}
+
+	if err := client.PC.SetRemoteDescription(answer); err != nil {
+		log.Println("Renegotiate SetRemoteDescription error:", err)
+	}
+}
+
+// === Recording Management ===
+
+func handleListRecordings(w http.ResponseWriter, r *http.Request) {
+	recordings := []map[string]interface{}{}
+
+	entries, err := os.ReadDir("recordings")
+	if err != nil {
 		json.NewEncoder(w).Encode(map[string]interface{}{"recordings": recordings})
 		return
 	}
 
-	for _, adminDir := range adminDirs {
-		if !adminDir.IsDir() {
-			if strings.HasSuffix(adminDir.Name(), ".mp3") {
-				info, _ := adminDir.Info()
-				recordings = append(recordings, RecordingInfo{
-					Filename:  adminDir.Name(),
-					Size:      info.Size(),
-					CreatedAt: info.ModTime().Format(time.RFC3339),
-					URL:       "/recordings/" + adminDir.Name(),
-				})
+	for _, entry := range entries {
+		if entry.IsDir() {
+			roomDir := "recordings/" + entry.Name()
+			files, _ := os.ReadDir(roomDir)
+			for _, f := range files {
+				if strings.HasSuffix(f.Name(), ".ogg") {
+					info, _ := f.Info()
+					recordings = append(recordings, map[string]interface{}{
+						"filename":  f.Name(),
+						"size":      info.Size(),
+						"createdAt": info.ModTime().Format(time.RFC3339),
+						"url":       fmt.Sprintf("/recordings/%s/%s", entry.Name(), f.Name()),
+					})
+				}
 			}
-			continue
-		}
-
-		adminPath := "recordings/" + adminDir.Name()
-		files, _ := os.ReadDir(adminPath)
-		for _, file := range files {
-			if file.IsDir() || !strings.HasSuffix(file.Name(), ".mp3") {
-				continue
-			}
-			info, _ := file.Info()
-			recordings = append(recordings, RecordingInfo{
-				Filename:  file.Name(),
-				Size:      info.Size(),
-				CreatedAt: info.ModTime().Format(time.RFC3339),
-				URL:       "/recordings/" + adminDir.Name() + "/" + file.Name(),
-			})
 		}
 	}
 
 	sort.Slice(recordings, func(i, j int) bool {
-		ti, _ := time.Parse(time.RFC3339, recordings[i].CreatedAt)
-		tj, _ := time.Parse(time.RFC3339, recordings[j].CreatedAt)
-		return ti.After(tj)
+		return recordings[i]["createdAt"].(string) > recordings[j]["createdAt"].(string)
 	})
 
-	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{"recordings": recordings})
 }
 
 func handleRecordingFile(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/recordings/")
-	filepath := "recordings/" + path
-	if strings.Contains(path, "..") {
-		http.Error(w, "Invalid path", http.StatusBadRequest)
+
+	if r.Method == "DELETE" {
+		filePath := "recordings/" + path
+		if err := os.Remove(filePath); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	switch r.Method {
-	case "GET":
-		http.ServeFile(w, r, filepath)
-	case "DELETE":
-		os.Remove(filepath)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Deleted"})
+	http.ServeFile(w, r, "recordings/"+path)
+}
+
+func mergeRecordings(roomID string) {
+	metaMu.Lock()
+	files := recordingMeta[roomID]
+	delete(recordingMeta, roomID)
+	metaMu.Unlock()
+
+	if len(files) == 0 {
+		return
+	}
+
+	log.Printf("[GO-SFU] Merging %d recordings for room %s", len(files), roomID)
+
+	roomDir := fmt.Sprintf("recordings/%s", roomID)
+	mergedFile := fmt.Sprintf("%s/merged_%s.ogg", roomDir, roomID)
+
+	if len(files) == 1 {
+		os.Rename(files[0].Filename, mergedFile)
+		return
+	}
+
+	// Sort by delay
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].DelayMs < files[j].DelayMs
+	})
+
+	// Build ffmpeg command for mixing
+	args := []string{}
+	for _, f := range files {
+		args = append(args, "-i", f.Filename)
+	}
+
+	filterComplex := ""
+	for i := range files {
+		filterComplex += fmt.Sprintf("[%d:a]", i)
+	}
+	filterComplex += fmt.Sprintf("amix=inputs=%d:duration=longest[out]", len(files))
+
+	args = append(args, "-filter_complex", filterComplex, "-map", "[out]", "-c:a", "libopus", "-b:a", "64k", mergedFile)
+
+	cmd := exec.Command("ffmpeg", args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		log.Printf("[GO-SFU] FFmpeg error: %v, output: %s", err, string(output))
+		return
+	}
+
+	log.Printf("[GO-SFU] Merged recording saved: %s", mergedFile)
+
+	// Clean up individual files
+	for _, f := range files {
+		os.Remove(f.Filename)
 	}
 }
