@@ -405,7 +405,7 @@ func handleJoinRoom(conn *websocket.Conn, msg map[string]interface{}) {
 	var oggFilename string
 
 	if room.AdminFolder != "" {
-		oggFilename = fmt.Sprintf("%s/%s_%s_%s.ogg", room.AdminFolder, roomID, role, clientID[:8])
+		oggFilename = fmt.Sprintf("%s/%s_%s_%s_%d.ogg", room.AdminFolder, roomID, role, userName, time.Now().UnixNano())
 		var err error
 		oggWriter, err = oggwriter.New(oggFilename, 48000, 2)
 		if err != nil {
@@ -663,58 +663,42 @@ func handleLeaveRoom(msg map[string]interface{}) {
 	log.Printf("[GO-SFU] Client left room: %s from %s", clientID, roomID)
 }
 
-// === Audio Forwarding (All-to-All with per-sender tracking) ===
+// === Audio Forwarding (All-to-All - Simple approach) ===
+// Each recipient receives audio from all senders on a single track with continuous sequence numbers
 
 func forwardAudio(room *Room, senderID string, senderRole string, packet *rtp.Packet) {
 	room.mu.RLock()
-	clients := room.Clients
-	room.mu.RUnlock()
+	defer room.mu.RUnlock()
 
-	// Each recipient maintains separate sequence/timestamp per sender
-	// This prevents packet interleaving when multiple users speak
-	for clientID, client := range clients {
+	// Forward to ALL other clients (everyone hears everyone)
+	for clientID, client := range room.Clients {
 		if clientID == senderID {
-			continue
+			continue // Don't send audio back to sender
 		}
 
-		if client.OutputTrack != nil {
+		if client.OutputTrack != nil && client.PC != nil {
+			// Use a single continuous sequence for each recipient
+			// This is simpler and more reliable than per-sender tracking
 			client.outMu.Lock()
-
-			// Initialize per-sender tracking maps if not exists
-			if client.senderSeq == nil {
-				client.senderSeq = make(map[string]uint16)
-				client.senderTs = make(map[string]uint32)
-				client.senderSSRC = make(map[string]uint32)
-			}
-
-			// Get or create SSRC for this sender
-			if _, exists := client.senderSSRC[senderID]; !exists {
-				// Use hash of senderID to create unique SSRC
-				ssrc := uint32(0)
-				for i, c := range senderID {
-					ssrc += uint32(c) * uint32(i+1)
-				}
-				client.senderSSRC[senderID] = ssrc
-				client.senderSeq[senderID] = 0
-				client.senderTs[senderID] = 0
-			}
-
-			// Increment sequence/timestamp for this specific sender
-			client.senderSeq[senderID]++
-			client.senderTs[senderID] += 960
+			client.outSeqNum++
+			client.outTimestamp += 960 // Opus frame size
 
 			newPacket := &rtp.Packet{
 				Header: rtp.Header{
 					Version:        2,
 					PayloadType:    111,
-					SequenceNumber: client.senderSeq[senderID],
-					Timestamp:      client.senderTs[senderID],
-					SSRC:           client.senderSSRC[senderID],
+					SequenceNumber: client.outSeqNum,
+					Timestamp:      client.outTimestamp,
+					SSRC:           room.OutputSSRC,
+					Marker:         packet.Marker,
 				},
 				Payload: packet.Payload,
 			}
 			client.outMu.Unlock()
-			client.OutputTrack.WriteRTP(newPacket)
+
+			if err := client.OutputTrack.WriteRTP(newPacket); err != nil {
+				// Ignore write errors (client may have disconnected)
+			}
 		}
 	}
 }
