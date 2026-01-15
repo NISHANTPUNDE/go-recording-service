@@ -918,24 +918,48 @@ func mergeRecordings(roomID string) {
 		return
 	}
 
-	// Sort by delay
+	// Sort by delay (earliest first)
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].DelayMs < files[j].DelayMs
 	})
 
-	// Build ffmpeg command for mixing
-	args := []string{}
+	// Find the minimum delay (this becomes our reference point)
+	minDelay := files[0].DelayMs
+
+	// Build ffmpeg command for mixing with proper delay alignment
+	args := []string{"-y"} // Overwrite output
 	for _, f := range files {
 		args = append(args, "-i", f.Filename)
 	}
 
+	// Build filter complex with adelay for proper sync
 	filterComplex := ""
-	for i := range files {
-		filterComplex += fmt.Sprintf("[%d:a]", i)
+	var delayedInputs []string
+
+	for i, f := range files {
+		// Calculate relative delay from the earliest recording
+		relativeDelay := f.DelayMs - minDelay
+		inputLabel := fmt.Sprintf("[a%d]", i)
+
+		if relativeDelay > 0 {
+			// Add delay to this audio stream (adelay takes milliseconds)
+			filterComplex += fmt.Sprintf("[%d:a]adelay=%d|%d%s;", i, relativeDelay, relativeDelay, inputLabel)
+		} else {
+			// No delay needed for the first/earliest recording
+			filterComplex += fmt.Sprintf("[%d:a]acopy%s;", i, inputLabel)
+		}
+		delayedInputs = append(delayedInputs, inputLabel)
 	}
-	filterComplex += fmt.Sprintf("amix=inputs=%d:duration=longest[out]", len(files))
+
+	// Mix all delayed inputs together
+	for _, label := range delayedInputs {
+		filterComplex += label
+	}
+	filterComplex += fmt.Sprintf("amix=inputs=%d:duration=longest:dropout_transition=0[out]", len(files))
 
 	args = append(args, "-filter_complex", filterComplex, "-map", "[out]", "-c:a", "libopus", "-b:a", "64k", mergedFile)
+
+	log.Printf("[GO-SFU] Running FFmpeg: ffmpeg %v", args)
 
 	cmd := exec.Command("ffmpeg", args...)
 	output, err := cmd.CombinedOutput()
